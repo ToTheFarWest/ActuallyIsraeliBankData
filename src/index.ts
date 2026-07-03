@@ -64,16 +64,16 @@ async function mapAccountsToTargets(accounts: TransactionsAccount[], targets: Ba
 }
 
 async function addTransactionsToActual(actualAccountId: string, accounts: TransactionsAccount[]): Promise<void> {
-    accounts.forEach(account => {
+    for (const account of accounts) {
         console.log(`Adding transactions for account ${account.accountNumber} to Actual account ${actualAccountId}...`);
 
-        let transactions: ActualTransaction[] = [];
+        const transactions: ActualTransaction[] = [];
 
         for (const txn of account.txns) {
             const actualTransaction: ActualTransaction = {
                 imported_id: txn.identifier?.toString(),
-                date: txn.date.split('T')[0], // Convert to YYYY-MM-DD format
-                amount: api.utils.amountToInteger(txn.chargedAmount),  // Convert to Actual's "amount" format
+                date: txn.date.split('T')[0],
+                amount: api.utils.amountToInteger(txn.chargedAmount),
                 payee_name: txn.description,
                 account: actualAccountId
             };
@@ -81,60 +81,53 @@ async function addTransactionsToActual(actualAccountId: string, accounts: Transa
             transactions.push(actualTransaction);
         }
 
-        // Import transactions to Actual using the API
-        api.importTransactions(actualAccountId, transactions).then(() => {
+        try {
+            await api.importTransactions(actualAccountId, transactions);
             console.log(`Successfully imported transactions for account ${account.accountNumber} to Actual account ${actualAccountId}`);
-        }).catch(err => {
+        } catch (err) {
             if (err instanceof Error) {
                 console.error(`Failed to import transactions for account ${account.accountNumber} to Actual account ${actualAccountId}:`, err.message);
             } else {
                 console.error(`Failed to import transactions for account ${account.accountNumber} to Actual account ${actualAccountId}:`, err);
             }
-        });
-    });
+        }
+    }
 }
 
 async function main(): Promise<void> {
     try {
-        // Read and validate the configuration
-        const rawJSON = JSON.parse(fs.readFileSync('config.json', 'utf-8'))
+        const rawJSON = JSON.parse(fs.readFileSync('config.json', 'utf-8'));
         const configData = AppConfigSchema.parse(rawJSON);
 
-        // Initialize the Actual API with the provided configuration (if needed)
         console.log('Initializing Actual API with provided configuration...');
         const { init, budget } = configData.actual;
         await api.init(init);
         await api.downloadBudget(budget.syncId, { password: budget.password });
 
-        // Get transactions from the banks (run in parallel)
-        await Promise.all(
+        const results = await Promise.allSettled(
             Object.entries(configData.banks).map(async ([companyIdStr, bankConfig]) => {
                 const companyId = companyIdStr as CompanyTypes;
                 const transactionsAccounts = await getTransactionsAccountsFromBank(companyId, bankConfig.credentials);
-
-                // Assign each scraped account to its target based on the config
                 const mappedAccounts = await mapAccountsToTargets(transactionsAccounts, bankConfig.targets);
 
-                // Add transactions to Actual
-                await Promise.all(
-                    Object.entries(mappedAccounts).map(([actualAccountId, accounts]) =>
-                        addTransactionsToActual(actualAccountId, accounts)
-                    )
-                );
+                for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
+                    await addTransactionsToActual(actualAccountId, accounts);
+                }
             })
         );
 
-        // Safely shut down Actual API
+        results.forEach((result, i) => {
+            if (result.status === 'rejected') {
+                const companyId = Object.keys(configData.banks)[i];
+                console.error(`Bank ${companyId} failed:`, result.reason);
+            }
+        });
+    } catch (err: unknown) {
+        console.error('Unexpected error:', err instanceof Error ? err.message : err);
+    } finally {
+        // Always shut down, even if something above failed.
         console.log('Shutting down Actual API...');
         await api.shutdown();
-
-    } catch (err: unknown) {
-        if (err instanceof Error) {
-            console.error('Unexpected error:', err.message);
-        } else {
-            console.error('Unexpected error:', err);
-        }
     }
 }
-
 main();
