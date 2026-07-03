@@ -11,8 +11,8 @@
     "start": "tsx src/index.ts"
   },
   "dependencies": {
-    "@actual-app/api": "^26.3.0",
-    "israeli-bank-scrapers": "^6.7.1",
+    "@actual-app/api": "^26.7.0",
+    "israeli-bank-scrapers": "^6.7.9",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   },
