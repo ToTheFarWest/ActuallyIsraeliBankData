@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@actual-app/api": "^26.7.0",
-    "israeli-bank-scrapers": "^6.7.9",
+    "israeli-bank-scrapers": "^6.13.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   },
