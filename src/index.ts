@@ -1,5 +1,6 @@
 import './shim.ts';
-import { CompanyTypes, createScraper, Scraper, ScraperCredentials, ScraperOptions, ScraperScrapingResult } from 'israeli-bank-scrapers';
+import { CompanyTypes, Scraper, ScraperCredentials, ScraperScrapingResult } from 'israeli-bank-scrapers';
+import { createBankScraper } from './scrapers.ts';
 import { type AppConfig, AppConfigSchema, type BankConfig } from './config.ts';
 import { type ActualTransaction, ActualTransactionSchema } from './types.ts';
 import { type TransactionsAccount } from 'israeli-bank-scrapers/lib/transactions.js';
@@ -13,21 +14,7 @@ async function getTransactionsAccountsFromBank(companyId: CompanyTypes, credenti
     const oneMonthAgo = new Date();
     oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
 
-    const options: ScraperOptions = {
-        companyId: companyId,
-        startDate: oneMonthAgo,
-        showBrowser: false,
-        verbose: true, // Set to true to include more debug info in the output
-        defaultTimeout: 60000, // Set a custom timeout for navigation (default is 30000 ms)
-        args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-        ],
-        navigationRetryCount: 3, // Number of times to retry navigation on failure
-    };
-
-    const scraper: Scraper<ScraperCredentials> = createScraper(options);
+    const scraper: Scraper<ScraperCredentials> = await createBankScraper(companyId, oneMonthAgo);
 
     const scrapeResult: ScraperScrapingResult = await scraper.scrape(credentials);
 
