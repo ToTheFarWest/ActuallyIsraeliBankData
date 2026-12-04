@@ -14,7 +14,7 @@ async function getTransactionsAccountsFromBank(companyId: CompanyTypes, credenti
     const oneMonthAgo = new Date();
     oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
 
-    const scraper: Scraper<ScraperCredentials> = await createBankScraper(companyId, oneMonthAgo);
+    const scraper: Scraper<ScraperCredentials> = createBankScraper(companyId, oneMonthAgo);
 
     const scrapeResult: ScraperScrapingResult = await scraper.scrape(credentials);
 
