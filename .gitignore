@@ -13,3 +13,5 @@ config.json
 
 # Financial data
 data/
+# Local debug output
+debug-otsar/

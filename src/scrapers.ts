@@ -1,6 +1,34 @@
 import { CompanyTypes, createScraper, type Scraper, type ScraperCredentials, type ScraperOptions } from 'israeli-bank-scrapers';
 import otsarHahayalModule from 'israeli-bank-scrapers/lib/scrapers/otsar-hahayal.js';
 import { waitUntilElementFound } from 'israeli-bank-scrapers/lib/helpers/elements-interactions.js';
+import * as fs from 'fs';
+import * as path from 'path';
+
+// Where a screenshot of the browser is saved when a bank fails. data/ is a mounted volume in Docker.
+const FAILURE_SCREENSHOT_DIR = 'data';
+
+// Failure screenshots older than this are deleted, so they don't pile up in data/.
+const FAILURE_SCREENSHOT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function pruneOldFailureScreenshots(): void {
+    const cutoff = Date.now() - FAILURE_SCREENSHOT_MAX_AGE_MS;
+    for (const name of fs.readdirSync(FAILURE_SCREENSHOT_DIR)) {
+        if (!/^failure-.*\.png$/.test(name)) {
+            continue;
+        }
+        const file = path.join(FAILURE_SCREENSHOT_DIR, name);
+        try {
+            if (fs.statSync(file).mtimeMs < cutoff) {
+                fs.unlinkSync(file);
+            }
+        } catch (err) {
+            console.warn(`Could not remove old failure screenshot ${file}:`, err instanceof Error ? err.message : err);
+        }
+    }
+}
+
+// The new portal can take a while to render after login, so give it longer than the default page timeout.
+const OTSAR_POST_LOGIN_TIMEOUT_MS = 120000;
 
 // The library ships CommonJS, so under nodenext the default import is the whole module.exports object.
 const OtsarHahayalScraper = otsarHahayalModule.default;
@@ -14,7 +42,7 @@ class PatchedOtsarHahayalScraper extends OtsarHahayalScraper {
         const originalPostAction = options.postAction;
         options.postAction = () => Promise.any([
             originalPostAction?.(),
-            waitUntilElementFound(this.page, '#portal-exit-portal', true),
+            waitUntilElementFound(this.page, '#portal-exit-portal', true, OTSAR_POST_LOGIN_TIMEOUT_MS),
         ]);
         return options;
     }
@@ -25,6 +53,10 @@ class PatchedOtsarHahayalScraper extends OtsarHahayalScraper {
 const CACHE_SENSITIVE_COMPANIES = new Set<CompanyTypes>([CompanyTypes.isracard, CompanyTypes.amex]);
 
 export function createBankScraper(companyId: CompanyTypes, startDate: Date): Scraper<ScraperCredentials> {
+    fs.mkdirSync(FAILURE_SCREENSHOT_DIR, { recursive: true });
+    pruneOldFailureScreenshots();
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+
     const options: ScraperOptions = {
         companyId,
         startDate,
@@ -37,6 +69,7 @@ export function createBankScraper(companyId: CompanyTypes, startDate: Date): Scr
             '--disable-dev-shm-usage',
         ],
         navigationRetryCount: 3, // Number of times to retry navigation on failure
+        storeFailureScreenShotPath: path.join(FAILURE_SCREENSHOT_DIR, `failure-${companyId}-${timestamp}.png`),
         preparePage: CACHE_SENSITIVE_COMPANIES.has(companyId)
             ? page => page.setCacheEnabled(true)
             : undefined,
