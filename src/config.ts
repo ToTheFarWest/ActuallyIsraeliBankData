@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { init } from '@actual-app/api';
+// Type-only: loading @actual-app/api before scraping breaks the Otsar HaHayal login (see index.ts).
+import type { init } from '@actual-app/api';
 import { CompanyTypes, type ScraperCredentials } from 'israeli-bank-scrapers';
 
 // 1. Extract the third-party type

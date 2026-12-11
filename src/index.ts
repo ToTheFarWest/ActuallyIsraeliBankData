@@ -4,9 +4,12 @@ import { createBankScraper } from './scrapers.ts';
 import { type AppConfig, AppConfigSchema, type BankConfig } from './config.ts';
 import { type ActualTransaction, ActualTransactionSchema } from './types.ts';
 import { type TransactionsAccount } from 'israeli-bank-scrapers/lib/transactions.js';
-import api from '@actual-app/api'
 import * as fs from 'fs'
 import { createHash } from 'node:crypto';
+
+// @actual-app/api is loaded only after all banks are scraped: with it loaded and connected in the same process,
+// the click on Otsar HaHayal's login button does nothing and the login times out. Never import it statically.
+type ActualApi = typeof import('@actual-app/api');
 
 // Some banks (e.g. Otsar HaHayal) return transactions without an identifier, so Actual can only match them
 // fuzzily and a repeat import may create duplicates. Build a stable ID from the transaction's content instead.
@@ -59,7 +62,7 @@ async function mapAccountsToTargets(accounts: TransactionsAccount[], targets: Ba
 }
 
 // Returns false if importing any of the accounts failed.
-async function addTransactionsToActual(companyId: CompanyTypes, actualAccountId: string, accounts: TransactionsAccount[]): Promise<boolean> {
+async function addTransactionsToActual(api: ActualApi, companyId: CompanyTypes, actualAccountId: string, accounts: TransactionsAccount[]): Promise<boolean> {
     let allImported = true;
     for (const account of accounts) {
         console.log(`Adding transactions for account ${account.accountNumber} to Actual account ${actualAccountId}...`);
@@ -103,35 +106,53 @@ async function addTransactionsToActual(companyId: CompanyTypes, actualAccountId:
     return allImported;
 }
 
+type ScrapedBank = {
+    companyId: CompanyTypes;
+    mappedAccounts: { [actualAccountId: string]: TransactionsAccount[] };
+};
+
 async function main(): Promise<void> {
+    const failedBanks: string[] = [];
+    let api: ActualApi | undefined;
     try {
         const rawJSON = JSON.parse(fs.readFileSync('config.json', 'utf-8'));
         const configData = AppConfigSchema.parse(rawJSON);
 
-        console.log('Initializing Actual API with provided configuration...');
-        const { init, budget } = configData.actual;
-        await api.init(init);
-        await api.downloadBudget(budget.syncId, { password: budget.password });
-
-        // Scrape one bank at a time. With all the browsers running at once, Otsar HaHayal's login timed out.
-        const failedBanks: string[] = [];
+        // Phase 1: scrape every bank, one at a time, before Actual is loaded.
+        const scrapedBanks: ScrapedBank[] = [];
         for (const [companyIdStr, bankConfig] of Object.entries(configData.banks)) {
             const companyId = companyIdStr as CompanyTypes;
             try {
                 const transactionsAccounts = await getTransactionsAccountsFromBank(companyId, bankConfig.credentials);
                 const mappedAccounts = await mapAccountsToTargets(transactionsAccounts, bankConfig.targets);
-
-                let allImported = true;
-                for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
-                    allImported = (await addTransactionsToActual(companyId, actualAccountId, accounts)) && allImported;
-                }
-                if (!allImported) {
-                    failedBanks.push(companyId);
-                }
+                scrapedBanks.push({ companyId, mappedAccounts });
             } catch (err: unknown) {
                 console.error(`Bank ${companyId} failed:`, err);
                 failedBanks.push(companyId);
             }
+        }
+
+        // Phase 2: connect to Actual and import what was scraped.
+        if (scrapedBanks.length > 0) {
+            console.log('Initializing Actual API with provided configuration...');
+            // The package is CommonJS, so under ESM its exports arrive on .default.
+            const actualModule = await import('@actual-app/api') as ActualApi & { default?: ActualApi };
+            api = actualModule.default ?? actualModule;
+            const { init, budget } = configData.actual;
+            await api.init(init);
+            await api.downloadBudget(budget.syncId, { password: budget.password });
+
+            for (const { companyId, mappedAccounts } of scrapedBanks) {
+                let allImported = true;
+                for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
+                    allImported = (await addTransactionsToActual(api, companyId, actualAccountId, accounts)) && allImported;
+                }
+                if (!allImported) {
+                    failedBanks.push(companyId);
+                }
+            }
+        } else {
+            console.error('No bank was scraped successfully; not connecting to Actual.');
         }
 
         if (failedBanks.length > 0) {
@@ -143,8 +164,10 @@ async function main(): Promise<void> {
         process.exitCode = 1;
     } finally {
         // Always shut down, even if something above failed.
-        console.log('Shutting down Actual API...');
-        await api.shutdown();
+        if (api) {
+            console.log('Shutting down Actual API...');
+            await api.shutdown();
+        }
     }
 }
 main();
