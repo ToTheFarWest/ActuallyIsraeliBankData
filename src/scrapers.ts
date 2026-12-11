@@ -7,6 +7,26 @@ import * as path from 'path';
 // Where a screenshot of the browser is saved when a bank fails. data/ is a mounted volume in Docker.
 const FAILURE_SCREENSHOT_DIR = 'data';
 
+// Failure screenshots older than this are deleted, so they don't pile up in data/.
+const FAILURE_SCREENSHOT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function pruneOldFailureScreenshots(): void {
+    const cutoff = Date.now() - FAILURE_SCREENSHOT_MAX_AGE_MS;
+    for (const name of fs.readdirSync(FAILURE_SCREENSHOT_DIR)) {
+        if (!/^failure-.*\.png$/.test(name)) {
+            continue;
+        }
+        const file = path.join(FAILURE_SCREENSHOT_DIR, name);
+        try {
+            if (fs.statSync(file).mtimeMs < cutoff) {
+                fs.unlinkSync(file);
+            }
+        } catch (err) {
+            console.warn(`Could not remove old failure screenshot ${file}:`, err instanceof Error ? err.message : err);
+        }
+    }
+}
+
 // The new portal can take a while to render after login, so give it longer than the default page timeout.
 const OTSAR_POST_LOGIN_TIMEOUT_MS = 120000;
 
@@ -34,6 +54,7 @@ const CACHE_SENSITIVE_COMPANIES = new Set<CompanyTypes>([CompanyTypes.isracard, 
 
 export function createBankScraper(companyId: CompanyTypes, startDate: Date): Scraper<ScraperCredentials> {
     fs.mkdirSync(FAILURE_SCREENSHOT_DIR, { recursive: true });
+    pruneOldFailureScreenshots();
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
 
     const options: ScraperOptions = {

@@ -26,14 +26,19 @@ const NON_UNIQUE_IDENTIFIER_BANKS = new Set<CompanyTypes>([CompanyTypes.otsarHah
 
 // Transactions imported before the composite IDs were introduced carry the bare reference as their imported_id.
 // Actual skips fuzzy matching for rows that already have a different ID, so for those rows keep the bare
-// reference to avoid importing them twice. Keyed by `${imported_id}|${date}|${amount}`.
+// reference to avoid importing them twice. Deleted rows are included, so that a transaction deleted by hand
+// still matches its deleted row (see reimportDeleted below). Keyed by `${imported_id}|${date}|${amount}`.
 async function getLegacyIdKeys(api: ActualApi, actualAccountId: string, dates: string[]): Promise<Set<string>> {
     if (dates.length === 0) {
         return new Set();
     }
     const sorted = [...dates].sort();
-    const existing = await api.getTransactions(actualAccountId, sorted[0], sorted[sorted.length - 1]);
-    return new Set(existing
+    const query = api.q('transactions')
+        .filter({ account: actualAccountId, date: { $gte: sorted[0], $lte: sorted[sorted.length - 1] } })
+        .select(['imported_id', 'date', 'amount'])
+        .withDead();
+    const { data } = await api.aqlQuery(query) as { data: { imported_id: string | null; date: string; amount: number }[] };
+    return new Set(data
         .filter(t => t.imported_id)
         .map(t => `${t.imported_id}|${t.date}|${t.amount}`));
 }
@@ -88,6 +93,7 @@ async function addTransactionsToActual(api: ActualApi, companyId: CompanyTypes, 
 
         const transactions: ActualTransaction[] = [];
         const occurrences = new Map<string, number>();
+        const referenceOccurrences = new Map<string, number>();
         const nonUniqueIds = NON_UNIQUE_IDENTIFIER_BANKS.has(companyId);
         let legacyIdKeys = new Set<string>();
         if (nonUniqueIds) {
@@ -104,11 +110,26 @@ async function addTransactionsToActual(api: ActualApi, companyId: CompanyTypes, 
         for (const txn of account.txns) {
             const date = txn.date.split('T')[0];
             const amount = api.utils.amountToInteger(txn.chargedAmount);
-            let importedId = txn.identifier?.toString();
-            if (importedId && nonUniqueIds && !legacyIdKeys.has(`${importedId}|${date}|${amount}`)) {
-                importedId = `${importedId}-${date}-${amount}`;
-            }
-            if (!importedId) {
+            let importedId: string | undefined;
+            if ((txn.status as string) === 'pending') {
+                // A pending transaction's date, amount or description may change when it posts, which would give it
+                // a different ID. Without an ID, Actual's fuzzy matching (date ±7 days, same amount) can still match
+                // the posted version to this row instead of adding it a second time.
+                importedId = undefined;
+            } else if (txn.identifier && nonUniqueIds) {
+                const reference = txn.identifier.toString();
+                const key = `${reference}|${date}|${amount}`;
+                const occurrence = referenceOccurrences.get(key) ?? 0;
+                referenceOccurrences.set(key, occurrence + 1);
+                if (occurrence === 0 && legacyIdKeys.has(key)) {
+                    importedId = reference;
+                } else {
+                    // The first occurrence gets no suffix, so IDs of already-imported rows stay the same.
+                    importedId = `${reference}-${date}-${amount}${occurrence > 0 ? `-${occurrence}` : ''}`;
+                }
+            } else if (txn.identifier) {
+                importedId = txn.identifier.toString();
+            } else {
                 const key = `${date}|${txn.chargedAmount}|${txn.description}`;
                 const occurrence = occurrences.get(key) ?? 0;
                 occurrences.set(key, occurrence + 1);
@@ -122,12 +143,15 @@ async function addTransactionsToActual(api: ActualApi, companyId: CompanyTypes, 
                 payee_name: txn.description,
                 account: actualAccountId
             };
-            ActualTransactionSchema.parse(actualTransaction);
             transactions.push(actualTransaction);
         }
 
         try {
-            await api.importTransactions(actualAccountId, transactions);
+            for (const transaction of transactions) {
+                ActualTransactionSchema.parse(transaction);
+            }
+            // Don't bring back transactions that were deleted by hand in Actual (its default is to re-import them).
+            await api.importTransactions(actualAccountId, transactions, { reimportDeleted: false });
             console.log(`Successfully imported transactions for account ${account.accountNumber} to Actual account ${actualAccountId}`);
         } catch (err) {
             if (err instanceof Error) {
@@ -178,11 +202,17 @@ async function main(): Promise<void> {
             await api.downloadBudget(budget.syncId, { password: budget.password });
 
             for (const { companyId, mappedAccounts } of scrapedBanks) {
-                let allImported = true;
-                for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
-                    allImported = (await addTransactionsToActual(api, companyId, actualAccountId, accounts)) && allImported;
-                }
-                if (!allImported) {
+                // One bank's bad data must not stop the import of the others.
+                try {
+                    let allImported = true;
+                    for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
+                        allImported = (await addTransactionsToActual(api, companyId, actualAccountId, accounts)) && allImported;
+                    }
+                    if (!allImported) {
+                        failedBanks.push(companyId);
+                    }
+                } catch (err: unknown) {
+                    console.error(`Importing bank ${companyId} into Actual failed:`, err);
                     failedBanks.push(companyId);
                 }
             }
@@ -201,8 +231,17 @@ async function main(): Promise<void> {
         // Always shut down, even if something above failed.
         if (api) {
             console.log('Shutting down Actual API...');
-            await api.shutdown();
+            try {
+                await api.shutdown();
+            } catch (err: unknown) {
+                console.error('Failed to shut down the Actual API:', err instanceof Error ? err.message : err);
+                process.exitCode = 1;
+            }
         }
     }
 }
-main();
+
+main().catch((err: unknown) => {
+    console.error('Fatal error:', err);
+    process.exitCode = 1;
+});
