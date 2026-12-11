@@ -19,6 +19,25 @@ function generateImportedId(companyId: CompanyTypes, accountNumber: string, date
     return `gen-${companyId}-${accountNumber}-${hash}`;
 }
 
+// Banks whose transaction identifier is a reference number that repeats across transactions (Otsar HaHayal uses the
+// same reference for recurring card payments). Actual matches imports by ID first, so a reused reference would be
+// matched to an old transaction and the new one would never be imported. For these banks, add the date and amount.
+const NON_UNIQUE_IDENTIFIER_BANKS = new Set<CompanyTypes>([CompanyTypes.otsarHahayal]);
+
+// Transactions imported before the composite IDs were introduced carry the bare reference as their imported_id.
+// Actual skips fuzzy matching for rows that already have a different ID, so for those rows keep the bare
+// reference to avoid importing them twice. Keyed by `${imported_id}|${date}|${amount}`.
+async function getLegacyIdKeys(api: ActualApi, actualAccountId: string, dates: string[]): Promise<Set<string>> {
+    if (dates.length === 0) {
+        return new Set();
+    }
+    const sorted = [...dates].sort();
+    const existing = await api.getTransactions(actualAccountId, sorted[0], sorted[sorted.length - 1]);
+    return new Set(existing
+        .filter(t => t.imported_id)
+        .map(t => `${t.imported_id}|${t.date}|${t.amount}`));
+}
+
 async function getTransactionsAccountsFromBank(companyId: CompanyTypes, credentials: ScraperCredentials): Promise<TransactionsAccount[]> {
 
     // Scrape only the last month of transactions to speed up the scraping process.
@@ -69,10 +88,26 @@ async function addTransactionsToActual(api: ActualApi, companyId: CompanyTypes, 
 
         const transactions: ActualTransaction[] = [];
         const occurrences = new Map<string, number>();
+        const nonUniqueIds = NON_UNIQUE_IDENTIFIER_BANKS.has(companyId);
+        let legacyIdKeys = new Set<string>();
+        if (nonUniqueIds) {
+            try {
+                legacyIdKeys = await getLegacyIdKeys(api, actualAccountId, account.txns.map(txn => txn.date.split('T')[0]));
+            } catch (err) {
+                // Without the legacy IDs, already-imported transactions would be imported again, so skip this account.
+                console.error(`Failed to read existing transactions of Actual account ${actualAccountId}:`, err instanceof Error ? err.message : err);
+                allImported = false;
+                continue;
+            }
+        }
 
         for (const txn of account.txns) {
             const date = txn.date.split('T')[0];
+            const amount = api.utils.amountToInteger(txn.chargedAmount);
             let importedId = txn.identifier?.toString();
+            if (importedId && nonUniqueIds && !legacyIdKeys.has(`${importedId}|${date}|${amount}`)) {
+                importedId = `${importedId}-${date}-${amount}`;
+            }
             if (!importedId) {
                 const key = `${date}|${txn.chargedAmount}|${txn.description}`;
                 const occurrence = occurrences.get(key) ?? 0;
@@ -83,7 +118,7 @@ async function addTransactionsToActual(api: ActualApi, companyId: CompanyTypes, 
             const actualTransaction: ActualTransaction = {
                 imported_id: importedId,
                 date,
-                amount: api.utils.amountToInteger(txn.chargedAmount),
+                amount,
                 payee_name: txn.description,
                 account: actualAccountId
             };
