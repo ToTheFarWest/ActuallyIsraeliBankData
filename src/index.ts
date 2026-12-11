@@ -50,7 +50,9 @@ async function mapAccountsToTargets(accounts: TransactionsAccount[], targets: Ba
     return mappedAccounts
 }
 
-async function addTransactionsToActual(actualAccountId: string, accounts: TransactionsAccount[]): Promise<void> {
+// Returns false if importing any of the accounts failed.
+async function addTransactionsToActual(actualAccountId: string, accounts: TransactionsAccount[]): Promise<boolean> {
+    let allImported = true;
     for (const account of accounts) {
         console.log(`Adding transactions for account ${account.accountNumber} to Actual account ${actualAccountId}...`);
 
@@ -77,8 +79,10 @@ async function addTransactionsToActual(actualAccountId: string, accounts: Transa
             } else {
                 console.error(`Failed to import transactions for account ${account.accountNumber} to Actual account ${actualAccountId}:`, err);
             }
+            allImported = false;
         }
     }
+    return allImported;
 }
 
 async function main(): Promise<void> {
@@ -91,26 +95,34 @@ async function main(): Promise<void> {
         await api.init(init);
         await api.downloadBudget(budget.syncId, { password: budget.password });
 
-        const results = await Promise.allSettled(
-            Object.entries(configData.banks).map(async ([companyIdStr, bankConfig]) => {
-                const companyId = companyIdStr as CompanyTypes;
+        // Scrape one bank at a time. With all the browsers running at once, Otsar HaHayal's login timed out.
+        const failedBanks: string[] = [];
+        for (const [companyIdStr, bankConfig] of Object.entries(configData.banks)) {
+            const companyId = companyIdStr as CompanyTypes;
+            try {
                 const transactionsAccounts = await getTransactionsAccountsFromBank(companyId, bankConfig.credentials);
                 const mappedAccounts = await mapAccountsToTargets(transactionsAccounts, bankConfig.targets);
 
+                let allImported = true;
                 for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
-                    await addTransactionsToActual(actualAccountId, accounts);
+                    allImported = (await addTransactionsToActual(actualAccountId, accounts)) && allImported;
                 }
-            })
-        );
-
-        results.forEach((result, i) => {
-            if (result.status === 'rejected') {
-                const companyId = Object.keys(configData.banks)[i];
-                console.error(`Bank ${companyId} failed:`, result.reason);
+                if (!allImported) {
+                    failedBanks.push(companyId);
+                }
+            } catch (err: unknown) {
+                console.error(`Bank ${companyId} failed:`, err);
+                failedBanks.push(companyId);
             }
-        });
+        }
+
+        if (failedBanks.length > 0) {
+            console.error(`Finished with failures in: ${failedBanks.join(', ')}`);
+            process.exitCode = 1;
+        }
     } catch (err: unknown) {
         console.error('Unexpected error:', err instanceof Error ? err.message : err);
+        process.exitCode = 1;
     } finally {
         // Always shut down, even if something above failed.
         console.log('Shutting down Actual API...');
