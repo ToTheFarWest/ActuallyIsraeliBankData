@@ -6,7 +6,15 @@ import { type ActualTransaction, ActualTransactionSchema } from './types.ts';
 import { type TransactionsAccount } from 'israeli-bank-scrapers/lib/transactions.js';
 import api from '@actual-app/api'
 import * as fs from 'fs'
+import { createHash } from 'node:crypto';
 
+// Some banks (e.g. Otsar HaHayal) return transactions without an identifier, so Actual can only match them
+// fuzzily and a repeat import may create duplicates. Build a stable ID from the transaction's content instead.
+// `occurrence` tells apart identical transactions on the same day (0 for the first, 1 for the second, ...).
+function generateImportedId(companyId: CompanyTypes, accountNumber: string, date: string, amount: number, description: string, occurrence: number): string {
+    const hash = createHash('sha256').update(`${date}|${amount}|${description}|${occurrence}`).digest('hex').slice(0, 24);
+    return `gen-${companyId}-${accountNumber}-${hash}`;
+}
 
 async function getTransactionsAccountsFromBank(companyId: CompanyTypes, credentials: ScraperCredentials): Promise<TransactionsAccount[]> {
 
@@ -51,17 +59,27 @@ async function mapAccountsToTargets(accounts: TransactionsAccount[], targets: Ba
 }
 
 // Returns false if importing any of the accounts failed.
-async function addTransactionsToActual(actualAccountId: string, accounts: TransactionsAccount[]): Promise<boolean> {
+async function addTransactionsToActual(companyId: CompanyTypes, actualAccountId: string, accounts: TransactionsAccount[]): Promise<boolean> {
     let allImported = true;
     for (const account of accounts) {
         console.log(`Adding transactions for account ${account.accountNumber} to Actual account ${actualAccountId}...`);
 
         const transactions: ActualTransaction[] = [];
+        const occurrences = new Map<string, number>();
 
         for (const txn of account.txns) {
+            const date = txn.date.split('T')[0];
+            let importedId = txn.identifier?.toString();
+            if (!importedId) {
+                const key = `${date}|${txn.chargedAmount}|${txn.description}`;
+                const occurrence = occurrences.get(key) ?? 0;
+                occurrences.set(key, occurrence + 1);
+                importedId = generateImportedId(companyId, account.accountNumber, date, txn.chargedAmount, txn.description, occurrence);
+            }
+
             const actualTransaction: ActualTransaction = {
-                imported_id: txn.identifier?.toString(),
-                date: txn.date.split('T')[0],
+                imported_id: importedId,
+                date,
                 amount: api.utils.amountToInteger(txn.chargedAmount),
                 payee_name: txn.description,
                 account: actualAccountId
@@ -105,7 +123,7 @@ async function main(): Promise<void> {
 
                 let allImported = true;
                 for (const [actualAccountId, accounts] of Object.entries(mappedAccounts)) {
-                    allImported = (await addTransactionsToActual(actualAccountId, accounts)) && allImported;
+                    allImported = (await addTransactionsToActual(companyId, actualAccountId, accounts)) && allImported;
                 }
                 if (!allImported) {
                     failedBanks.push(companyId);
